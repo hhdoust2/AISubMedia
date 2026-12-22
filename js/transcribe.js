@@ -352,6 +352,64 @@ export function capSegmentDurations(segments) {
     return result;
 }
 
+// حداقل مدت نمایش + حذف تکراری پشت‌سرهم: ویسپر گاهی سگمنت‌های خیلی کوتاه
+// (زیر ۰٫۵ ثانیه، حتی ۰٫۰۲ ثانیه) و خط تکراری چسبیده به هم می‌دهد که در
+// پخش‌کننده عملاً دیده نمی‌شوند. این گذر: ۱) تکراری‌های چسبیدهٔ هم‌متن را
+// یکی می‌کند، ۲) تکهٔ خیلی کوتاهِ چسبیده به خط بعد را در آن ادغام می‌کند،
+// ۳) پایان خط‌های کوتاه را تا حداقل مدت نمایش جلو می‌برد (بدون هم‌پوشانی
+// با خط بعد).
+const MIN_SEGMENT_SECONDS = 0.8;
+const TINY_SEGMENT_SECONDS = 0.5;
+
+function normalizeDupText(text) {
+    return (text || '').trim().replace(/\s+/g, ' ').replace(/[.!?؟…،,؛;:]+$/u, '').toLowerCase();
+}
+
+export function normalizeSegmentTiming(segments) {
+    const sorted = [...(segments || [])].sort((a, b) => a.start - b.start);
+
+    // ۱) ادغام تکراری‌های پشت‌سرهمِ چسبیده (فاصله کمتر از ۱ ثانیه)
+    const deduped = [];
+    sorted.forEach((seg) => {
+        const prev = deduped[deduped.length - 1];
+        if (prev && normalizeDupText(prev.text) && normalizeDupText(prev.text) === normalizeDupText(seg.text)
+            && seg.start - prev.end < 1 && seg.end - prev.start <= MAX_SEGMENT_SECONDS) {
+            prev.end = Math.max(prev.end, seg.end);
+            return;
+        }
+        deduped.push({ ...seg });
+    });
+
+    // ۲) ادغام تکهٔ خیلی کوتاه در خط بعد، اگر چسبیده باشد و مجموع از سقف رد نشود
+    const merged = [];
+    deduped.forEach((seg) => {
+        const prev = merged[merged.length - 1];
+        if (prev && prev.end - prev.start < TINY_SEGMENT_SECONDS
+            && seg.start - prev.end < 0.3
+            && seg.end - prev.start <= MAX_SEGMENT_SECONDS
+            && (prev.text || '').trim() && (seg.text || '').trim()) {
+            merged[merged.length - 1] = {
+                ...seg,
+                start: prev.start,
+                text: prev.text.trim() + ' ' + seg.text.trim(),
+            };
+            return;
+        }
+        merged.push(seg);
+    });
+
+    // ۳) حداقل مدت نمایش، بدون هم‌پوشانی با شروع خط بعد
+    return merged.map((seg, i) => {
+        const next = merged[i + 1];
+        let end = Math.max(seg.end, seg.start + MIN_SEGMENT_SECONDS);
+        if (next && end > next.start - 0.04) {
+            end = Math.max(seg.end, next.start - 0.04);
+        }
+        if (!(end > seg.start)) end = seg.start + 0.04;
+        return end === seg.end ? seg : { ...seg, end };
+    });
+}
+
 /**
  * @param {File} file
  * @param {object} ctx - عناصر DOM و تنظیمات لازم (از ui.js تزریق می‌شود)
@@ -477,7 +535,7 @@ export function processAudioFile(file, ctx) {
                 throw new Error('هیچ مکالمه‌ای تشخیص داده نشد؛ فایل فقط موسیقی یا سکوت است؟');
             }
             const refinedSegments = refineSegmentStarts(filteredSegments, data.words);
-            const segments = capSegmentDurations(filterHallucinatedSegments(splitLongSegments(refinedSegments, data.words)));
+            const segments = normalizeSegmentTiming(capSegmentDurations(filterHallucinatedSegments(splitLongSegments(refinedSegments, data.words))));
 
             let srt;
             if (isGoogleTranslate) {
