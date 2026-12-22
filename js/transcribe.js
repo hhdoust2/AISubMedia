@@ -281,6 +281,77 @@ function splitLongSegments(segments, words) {
     return result.map((seg) => (seg.end > seg.start ? seg : { ...seg, end: seg.start + 0.5 }));
 }
 
+// سقف مدت نمایش هر خط: splitLongSegments فقط وقتی می‌شکند که متن چندجمله‌ای
+// و به‌اندازه کافی بلند باشد؛ سگمنت‌های خیلی بلندِ کم‌متن (سکوت/موسیقی داخل
+// سگمنت) یا بدون علائم جمله‌بندی از آن رد می‌شوند و خطی مثلاً ۶۳ثانیه‌ای روی
+// صفحه می‌ماند. این گذر نهایی هر خط بالای ۷ ثانیه را یا کوتاه می‌کند (متن کم
+// نسبت به مدت = سکوت داخل سگمنت) یا بر اساس کلمه‌ها به تکه‌های زیر ۷ ثانیه
+// می‌شکند و زمان را متناسب با طول هر تکه تقسیم می‌کند.
+const MAX_SEGMENT_SECONDS = 7;
+const READING_CHARS_PER_SECOND = 12; // سرعت خواندن محافظه‌کارانه برای برآورد مدت لازم متن
+
+export function capSegmentDurations(segments) {
+    const result = [];
+    (segments || []).forEach((seg) => {
+        const duration = seg.end - seg.start;
+        const text = (seg.text || '').trim();
+        if (!(duration > MAX_SEGMENT_SECONDS) || !text) {
+            result.push(seg);
+            return;
+        }
+
+        const needed = text.length / READING_CHARS_PER_SECOND;
+        if (needed <= MAX_SEGMENT_SECONDS) {
+            // متن کوتاه ولی بازه بلند: بیشتر بازه سکوت است؛ پایان خط را به
+            // مدت لازم برای خواندن متن محدود کن تا روی صفحه نماند.
+            result.push({ ...seg, end: seg.start + Math.max(1.5, needed) });
+            return;
+        }
+
+        // متن بلند: اگر بازه خیلی بلندتر از مدت لازم متن است، پنجره مؤثر را
+        // فشرده کن (سکوت‌های داخل سگمنت) وگرنه کل بازه را نگه دار.
+        const effective = duration > needed * 2 ? Math.min(duration, Math.max(needed * 1.25, MAX_SEGMENT_SECONDS)) : duration;
+        // حاشیه امن: تقسیم متناسب با کاراکتر دقیقاً مساوی نیست، پس تعداد
+        // تکه‌ها را با سقف ۶ ثانیه حساب کن تا هیچ تکه‌ای از ۷ رد نشود.
+        const chunkCount = Math.max(
+            Math.ceil(effective / (MAX_SEGMENT_SECONDS - 1)),
+            Math.ceil(text.length / 90),
+        );
+        const words = text.split(/\s+/).filter(Boolean);
+        const targetChars = text.length / chunkCount;
+        const chunks = [];
+        let current = '';
+        words.forEach((word, i) => {
+            const candidate = current ? current + ' ' + word : word;
+            const remainingWords = words.length - i;
+            const remainingChunks = chunkCount - chunks.length;
+            if (current && current.length >= targetChars && remainingWords >= remainingChunks - 1 && chunks.length < chunkCount - 1) {
+                chunks.push(current);
+                current = word;
+            } else {
+                current = candidate;
+            }
+        });
+        if (current) chunks.push(current);
+
+        const totalChars = chunks.reduce((a, c) => a + c.length, 0) || 1;
+        let cursor = seg.start;
+        chunks.forEach((chunk, i) => {
+            const isLast = i === chunks.length - 1;
+            const chunkStart = cursor;
+            const chunkEnd = isLast
+                ? seg.start + effective
+                : Math.min(seg.start + effective, cursor + effective * (chunk.length / totalChars));
+            cursor = chunkEnd;
+            // سقف سخت: تقسیم متناسب ممکن است کمی از ۷ رد شود؛ پایان تکه را
+            // ببند (فاصلهٔ کوتاه تا شروع تکهٔ بعد از سکوت بهتر از خط بلند است).
+            const cappedEnd = Math.min(chunkEnd, chunkStart + MAX_SEGMENT_SECONDS);
+            result.push({ ...seg, start: chunkStart, end: Math.max(cappedEnd, chunkStart + 0.5), text: chunk });
+        });
+    });
+    return result;
+}
+
 /**
  * @param {File} file
  * @param {object} ctx - عناصر DOM و تنظیمات لازم (از ui.js تزریق می‌شود)
@@ -406,7 +477,7 @@ export function processAudioFile(file, ctx) {
                 throw new Error('هیچ مکالمه‌ای تشخیص داده نشد؛ فایل فقط موسیقی یا سکوت است؟');
             }
             const refinedSegments = refineSegmentStarts(filteredSegments, data.words);
-            const segments = filterHallucinatedSegments(splitLongSegments(refinedSegments, data.words));
+            const segments = capSegmentDurations(filterHallucinatedSegments(splitLongSegments(refinedSegments, data.words)));
 
             let srt;
             if (isGoogleTranslate) {
