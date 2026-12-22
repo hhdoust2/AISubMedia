@@ -8,6 +8,7 @@ import { CLOUDFLARE_PROVIDER_KEY, getCloudflareSettings, getBackendApiKey } from
 // /transcribe-cloudflare فرستاده می‌شود و بک‌اند آن را به Workers AI می‌دهد.
 const CF_MAX_DIRECT_BYTES = 3.5 * 1024 * 1024;
 const CF_CHUNK_SECONDS = 120;
+const CF_PARALLEL_CHUNKS = 4; // تکه‌ها هم‌زمان فرستاده می‌شوند؛ ترتیب خروجی حفظ می‌شود
 
 function encodeWav16kMono(samples, sampleRate) {
     const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -58,11 +59,10 @@ async function transcribeWithCloudflare(file, cf, onProgress) {
     for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c));
     const chunkSamples = Math.floor(CF_CHUNK_SECONDS * srcRate);
     const chunks = Math.ceil(total / chunkSamples);
-    const all = [];
-    for (let i = 0; i < chunks; i++) {
+    const ratio = srcRate / 16000;
+    const encodeChunk = (i) => {
         const start = i * chunkSamples;
         const end = Math.min(total, start + chunkSamples);
-        const ratio = srcRate / 16000;
         const outLen = Math.floor((end - start) / ratio);
         const mono = new Float32Array(outLen);
         for (let j = 0; j < outLen; j++) {
@@ -71,12 +71,34 @@ async function transcribeWithCloudflare(file, cf, onProgress) {
             for (const ch of channels) sum += ch[idx] || 0;
             mono[j] = sum / channels.length;
         }
-        onProgress(10 + Math.round((i / chunks) * 70), `تبدیل تکه ${i + 1} از ${chunks} با Cloudflare Whisper...`);
-        const segs = await cfTranscribeChunk(encodeWav16kMono(mono, 16000), `chunk-${i}.wav`, cf);
-        const offset = start / srcRate;
-        for (const s of segs) all.push({ ...s, start: s.start + offset, end: s.end + offset });
-    }
-    return all;
+        return encodeWav16kMono(mono, 16000);
+    };
+    // موازی‌سازی: حداکثر CF_PARALLEL_CHUNKS تکه هم‌زمان؛ نتیجه هر تکه در
+    // جای خودش می‌نشیند تا ترتیب و آفست زمانی زیرنویس‌ها عوض نشود.
+    // خطای هر تکه کل کار را با پیام روشن متوقف می‌کند (خروجی ناقص ساخته نمی‌شود).
+    const results = new Array(chunks);
+    let next = 0;
+    let done = 0;
+    let failure = null;
+    onProgress(10, `تبدیل ${chunks} تکه با Cloudflare Whisper (موازی، ${Math.min(CF_PARALLEL_CHUNKS, chunks)} هم‌زمان)...`);
+    const worker = async () => {
+        while (next < chunks && !failure) {
+            const i = next++;
+            try {
+                const segs = await cfTranscribeChunk(encodeChunk(i), `chunk-${i}.wav`, cf);
+                const offset = (i * chunkSamples) / srcRate;
+                results[i] = segs.map((s) => ({ ...s, start: s.start + offset, end: s.end + offset }));
+            } catch (e) {
+                failure = new Error(`تکه ${i + 1} از ${chunks} ناموفق بود: ${e.message || e}`);
+                return;
+            }
+            done++;
+            onProgress(10 + Math.round((done / chunks) * 70), `تبدیل تکه‌ها با Cloudflare Whisper: ${done} از ${chunks} تمام شد...`);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(CF_PARALLEL_CHUNKS, chunks) }, worker));
+    if (failure) throw failure;
+    return results.flat();
 }
 
 // اگر Whisper تایم‌استمپ کلمه‌به‌کلمه برگردانده باشد (data.words)، شروع هر
