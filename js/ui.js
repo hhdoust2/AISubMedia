@@ -5,6 +5,7 @@ import {
     addProvider, addApiKey, deleteApiKey,
     deleteProvider, deleteModel, updateModelRps, updateProviderUrl,
     exportConfig, importConfig, getBackendApiKey, setBackendApiKey,
+    CLOUDFLARE_PROVIDER_KEY, getCloudflareSettings, setCloudflareSettings, cloudflareTranslateUrl,
 } from './config.js';
 import { parseSrtBlocks, buildSrtFromBlocks, ensureSrtIntegrity } from './srt.js';
 import { translateSegmentsWithGoogle, translateSrtWithAI } from './translate.js';
@@ -228,8 +229,11 @@ export function initApp() {
                 });
             }
         });
-        if (assignWhisperSelect) fillSelectOptions(assignWhisperSelect, '-- انتخاب پروایدر --', provItems);
-        if (assignTranslateSelect) fillSelectOptions(assignTranslateSelect, '-- انتخاب پروایدر --', provItems);
+        const cf = getCloudflareSettings();
+        const cfWhisperItems = [...provItems, { value: `${CLOUDFLARE_PROVIDER_KEY}|whisper`, label: `☁️ Cloudflare Whisper (${cf.whisperModel.replace('@cf/openai/', '')})` }];
+        const cfTranslateItems = [...provItems, { value: `${CLOUDFLARE_PROVIDER_KEY}|translate`, label: `☁️ Cloudflare ترجمه (${cf.translateModel.replace('@cf/', '')})` }];
+        if (assignWhisperSelect) fillSelectOptions(assignWhisperSelect, '-- انتخاب پروایدر --', cfWhisperItems);
+        if (assignTranslateSelect) fillSelectOptions(assignTranslateSelect, '-- انتخاب پروایدر --', cfTranslateItems);
 
         const keyItems = (configData.api_keys || []).map((kObj) => ({ value: kObj.key, label: kObj.label }));
         const deleteKeyItems = (configData.api_keys || []).map((kObj, idx) => ({ value: String(idx), label: kObj.label }));
@@ -342,8 +346,12 @@ export function initApp() {
         const configData = getConfig();
         const pKey = srtProviderSelect ? srtProviderSelect.value : '';
         const prov = configData.providers[pKey];
-        const items = prov && prov.models ? prov.models.map((m) => ({ value: m.name, label: m.name })) : [];
-        if (srtModelSelect) fillSelectOptions(srtModelSelect, prov ? '-- انتخاب مدل --' : '-- ابتدا پروایدر را انتخاب کنید --', items);
+        let items = prov && prov.models ? prov.models.map((m) => ({ value: m.name, label: m.name })) : [];
+        if (pKey === CLOUDFLARE_PROVIDER_KEY) {
+            const m = getCloudflareSettings().translateModel;
+            items = [{ value: m, label: m }];
+        }
+        if (srtModelSelect) fillSelectOptions(srtModelSelect, (prov || pKey === CLOUDFLARE_PROVIDER_KEY) ? '-- انتخاب مدل --' : '-- ابتدا پروایدر را انتخاب کنید --', items);
     }
 
     function updateSrtTabDropdowns() {
@@ -352,6 +360,7 @@ export function initApp() {
             value: pKey,
             label: configData.providers[pKey].name || pKey,
         }));
+        provItems.push({ value: CLOUDFLARE_PROVIDER_KEY, label: '☁️ Cloudflare (Workers AI)' });
         if (srtProviderSelect) fillSelectOptions(srtProviderSelect, '-- انتخاب پروایدر --', provItems);
 
         const keyItems = (configData.api_keys || []).map((kObj) => ({ value: kObj.key, label: kObj.label }));
@@ -411,6 +420,18 @@ export function initApp() {
 
     // کلید بک‌اند: فقط در همین مرورگر ذخیره می‌شود و در هر درخواست ترجمه
     // با هدر X-API-Key به سرور خودمان فرستاده می‌شود.
+    const cfSaveBtn = document.getElementById('cfSaveBtn');
+    if (cfSaveBtn) cfSaveBtn.addEventListener('click', () => {
+        setCloudflareSettings({
+            accountId: document.getElementById('cfAccountId')?.value || '',
+            apiToken: document.getElementById('cfApiToken')?.value || '',
+            whisperModel: document.getElementById('cfWhisperModel')?.value || '',
+            translateModel: document.getElementById('cfTranslateModel')?.value || '',
+        });
+        updateDropdowns(); updateSrtTabDropdowns();
+        alert('تنظیمات کلادفلر ذخیره شد. گزینه ☁️ Cloudflare در لیست پروایدرها قابل انتخاب است.');
+    });
+
     if (saveBackendKeyBtn) saveBackendKeyBtn.addEventListener('click', () => {
         setBackendApiKey(backendKeyInput ? backendKeyInput.value : '');
         alert('کلید بک‌اند ذخیره شد. باید دقیقاً همان مقدار BACKEND_API_KEY در Vercel باشد.');
@@ -546,12 +567,20 @@ export function initApp() {
         let translateProvUrl = null;
         let translateModelName = null;
         
+        let translateApiKey = null;
         if (translateVal && translateVal.includes('|')) {
             const [pKey, mName] = translateVal.split('|');
-            translateModelName = mName;
-            translateProvUrl = configData.providers[pKey]?.url;
-            const foundModel = configData.providers[pKey]?.models?.find(m => m.name === mName);
-            if (foundModel) translateMaxRps = foundModel.maxRps;
+            if (pKey === CLOUDFLARE_PROVIDER_KEY) {
+                const cf = getCloudflareSettings();
+                translateProvUrl = cloudflareTranslateUrl(cf.accountId);
+                translateModelName = cf.translateModel;
+                translateApiKey = cf.apiToken;
+            } else {
+                translateModelName = mName;
+                translateProvUrl = configData.providers[pKey]?.url;
+                const foundModel = configData.providers[pKey]?.models?.find(m => m.name === mName);
+                if (foundModel) translateMaxRps = foundModel.maxRps;
+            }
         }
 
         processAudioFile(file, {
@@ -564,6 +593,7 @@ export function initApp() {
             translateMaxRps,
             translateProvUrl,      // اضافه شدن url پروایدر ترجمه
             translateModelName,    // اضافه شدن نام مدل ترجمه
+            translateApiKey,       // کلید جایگزین (Cloudflare)
             onDone: (srt) => { srtContent = srt; },
         });
     }
@@ -592,11 +622,19 @@ export function initApp() {
             tModel = srtModelSelect ? srtModelSelect.value : '';
             tKey = srtKeySelect ? srtKeySelect.value : '';
             if (!pKey) { alert('لطفاً پروایدر ترجمه را انتخاب کنید.'); return; }
-            if (!tModel) { alert('لطفاً مدل ترجمه را انتخاب کنید.'); return; }
-            if (!tKey) { alert('لطفاً کلید API را انتخاب کنید.'); return; }
-            tProvUrl = configData.providers[pKey]?.url;
-            const foundModel = configData.providers[pKey]?.models?.find(m => m.name === tModel);
-            tProvMaxRps = foundModel ? foundModel.maxRps : null;
+            if (pKey === CLOUDFLARE_PROVIDER_KEY) {
+                const cf = getCloudflareSettings();
+                if (!cf.accountId || !cf.apiToken) { alert('ابتدا Account ID و API Token کلادفلر را در تب تنظیمات وارد کنید.'); return; }
+                tProvUrl = cloudflareTranslateUrl(cf.accountId);
+                tModel = tModel || cf.translateModel;
+                tKey = cf.apiToken;
+            } else {
+                if (!tModel) { alert('لطفاً مدل ترجمه را انتخاب کنید.'); return; }
+                if (!tKey) { alert('لطفاً کلید API را انتخاب کنید.'); return; }
+                tProvUrl = configData.providers[pKey]?.url;
+                const foundModel = configData.providers[pKey]?.models?.find(m => m.name === tModel);
+                tProvMaxRps = foundModel ? foundModel.maxRps : null;
+            }
         }
 
         const srtEls = { state: srtProgressState, bar: srtProgressBar, percent: srtProgressPercent };
@@ -682,6 +720,10 @@ export function initApp() {
     loadConfig();
     updateDropdowns();
     if (backendKeyInput) backendKeyInput.value = getBackendApiKey();
+    { const cf = getCloudflareSettings();
+      const setV = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      setV('cfAccountId', cf.accountId); setV('cfApiToken', cf.apiToken);
+      setV('cfWhisperModel', cf.whisperModel); setV('cfTranslateModel', cf.translateModel); }
 
     // --- Small UI fixes to ensure consistent mobile behavior ---
     try {

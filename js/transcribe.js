@@ -1,6 +1,83 @@
 // آپلود و تبدیل فایل صوتی به متن (مستقیم از مرورگر به پروایدر Whisper منتخب کاربر)
 import { convertSegmentsToSRT } from './srt.js';
 import { translateSegmentsWithGoogle, translateSrtWithAI } from './translate.js';
+import { CLOUDFLARE_PROVIDER_KEY, getCloudflareSettings, getBackendApiKey } from './config.js';
+
+// ---------- Cloudflare Workers AI: تبدیل صدا از مسیر بک‌اند خودمان ----------
+// کلادفلر مسیر سازگار با OpenAI برای صدا ندارد؛ فایل (یا تکه‌های WAV) به
+// /transcribe-cloudflare فرستاده می‌شود و بک‌اند آن را به Workers AI می‌دهد.
+const CF_MAX_DIRECT_BYTES = 3.5 * 1024 * 1024;
+const CF_CHUNK_SECONDS = 120;
+
+function encodeWav16kMono(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+    writeStr(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true);
+    writeStr(8, 'WAVE'); writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    writeStr(36, 'data'); view.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function cfTranscribeChunk(blob, filename, cf) {
+    const fd = new FormData();
+    fd.append('file', blob, filename);
+    fd.append('account_id', cf.accountId);
+    fd.append('api_token', cf.apiToken);
+    fd.append('model', cf.whisperModel);
+    const headers = {};
+    const bk = getBackendApiKey();
+    if (bk) headers['X-API-Key'] = bk;
+    const res = await fetch('/transcribe-cloudflare', { method: 'POST', headers, body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('خطای کلادفلر: ' + res.status));
+    return data.segments || [];
+}
+
+async function transcribeWithCloudflare(file, cf, onProgress) {
+    if (file.size <= CF_MAX_DIRECT_BYTES) {
+        onProgress(30, 'در حال تبدیل صدا با Cloudflare Whisper...');
+        return await cfTranscribeChunk(file, file.name || 'audio', cf);
+    }
+    // فایل بزرگ: رمزگشایی در مرورگر و برش به تکه‌های ۲ دقیقه‌ای WAV تک‌کاناله 16kHz
+    onProgress(5, 'در حال آماده‌سازی تکه‌های صدا برای کلادفلر...');
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    let decoded;
+    try { decoded = await audioCtx.decodeAudioData(await file.arrayBuffer()); }
+    catch { throw new Error('مرورگر نتوانست این فایل بزرگ را برای برش رمزگشایی کند؛ فایل کوچک‌تر یا فرمت دیگری امتحان کنید.'); }
+    const srcRate = decoded.sampleRate;
+    const total = decoded.length;
+    const channels = [];
+    for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c));
+    const chunkSamples = Math.floor(CF_CHUNK_SECONDS * srcRate);
+    const chunks = Math.ceil(total / chunkSamples);
+    const all = [];
+    for (let i = 0; i < chunks; i++) {
+        const start = i * chunkSamples;
+        const end = Math.min(total, start + chunkSamples);
+        const ratio = srcRate / 16000;
+        const outLen = Math.floor((end - start) / ratio);
+        const mono = new Float32Array(outLen);
+        for (let j = 0; j < outLen; j++) {
+            const idx = start + Math.floor(j * ratio);
+            let sum = 0;
+            for (const ch of channels) sum += ch[idx] || 0;
+            mono[j] = sum / channels.length;
+        }
+        onProgress(10 + Math.round((i / chunks) * 70), `تبدیل تکه ${i + 1} از ${chunks} با Cloudflare Whisper...`);
+        const segs = await cfTranscribeChunk(encodeWav16kMono(mono, 16000), `chunk-${i}.wav`, cf);
+        const offset = start / srcRate;
+        for (const s of segs) all.push({ ...s, start: s.start + offset, end: s.end + offset });
+    }
+    return all;
+}
 
 // اگر Whisper تایم‌استمپ کلمه‌به‌کلمه برگردانده باشد (data.words)، شروع هر
 // segment را روی شروع واقعی اولین کلمه و پایانش را روی پایان واقعی آخرین
@@ -196,7 +273,10 @@ export function processAudioFile(file, ctx) {
         onDone,
         // دریافت مقادیر ارسال‌شده از ui.js (اگر ارسال شده باشند)
         whisperMaxRps, translateMaxRps, translateProvUrl: ctxTranslateProvUrl, translateModelName: ctxTranslateModelName,
+        translateApiKey: ctxTranslateApiKey,
     } = ctx;
+    const isCloudflareWhisper = wValOf(assignWhisperSelect).startsWith(CLOUDFLARE_PROVIDER_KEY + '|');
+    function wValOf(sel) { return sel ? sel.value : ''; }
 
     const wVal = assignWhisperSelect.value;
     const tVal = assignTranslateSelect.value;
@@ -206,16 +286,24 @@ export function processAudioFile(file, ctx) {
     const isTranslate = aiTranslateCheckbox.checked;
     let translateWarningMsg = null;
 
+    const cfSettings = getCloudflareSettings();
+    const isCloudflareTranslate = tVal.startsWith(CLOUDFLARE_PROVIDER_KEY + '|');
     if (!wVal) { alert('لطفاً پروایدر تبدیل صوت را انتخاب کنید.'); return; }
-    if (!wKey) { alert('لطفاً کلید API بخش تبدیل صوت را انتخاب کنید.'); return; }
+    if (isCloudflareWhisper && (!cfSettings.accountId || !cfSettings.apiToken)) {
+        alert('ابتدا Account ID و API Token کلادفلر را در تب تنظیمات وارد کنید.'); return;
+    }
+    if (!isCloudflareWhisper && !wKey) { alert('لطفاً کلید API بخش تبدیل صوت را انتخاب کنید.'); return; }
     if (isTranslate) {
         if (!tVal) { alert('لطفاً پروایدر/مدل ترجمه را انتخاب کنید.'); return; }
-        if (!tKey) { alert('لطفاً کلید API بخش ترجمه را انتخاب کنید.'); return; }
+        if (isCloudflareTranslate && (!cfSettings.accountId || !cfSettings.apiToken)) {
+            alert('ابتدا Account ID و API Token کلادفلر را در تب تنظیمات وارد کنید.'); return;
+        }
+        if (!isCloudflareTranslate && !tKey) { alert('لطفاً کلید API بخش ترجمه را انتخاب کنید.'); return; }
     }
 
     const [wProvName, wModel] = wVal.split('|');
-    const wProvUrl = configData.providers[wProvName]?.url;
-    if (!wProvUrl) { alert('پروایدر انتخاب‌شده معتبر نیست.'); return; }
+    const wProvUrl = isCloudflareWhisper ? '' : configData.providers[wProvName]?.url;
+    if (!isCloudflareWhisper && !wProvUrl) { alert('پروایدر انتخاب‌شده معتبر نیست.'); return; }
 
     let tProvUrl = '', tModel = '', tProvMaxRps = null;
     if (isTranslate) {
@@ -285,13 +373,8 @@ export function processAudioFile(file, ctx) {
         output.innerText = message;
     };
 
-    xhr.onload = async function () {
-        if (xhr.status < 200 || xhr.status >= 300) {
-            fail('خطای سرور پروایدر: ' + xhr.responseText);
-            return;
-        }
+    const handleData = async (data) => {
         try {
-            const data = JSON.parse(xhr.responseText);
             if (!data.segments) {
                 throw new Error('ساختار پاسخ زیرنویس معتبر نیست.');
             }
@@ -313,7 +396,7 @@ export function processAudioFile(file, ctx) {
             } else {
                 srt = convertSegmentsToSRT(segments);
                 if (isTranslate) {
-                    const trResult = await translateSrtWithAI(srt, tProvUrl, tModel, tKey, { state: progressState, bar: progressBar, percent: progressPercent }, { maxRps: tProvMaxRps });
+                    const trResult = await translateSrtWithAI(srt, tProvUrl, tModel, ctxTranslateApiKey || tKey, { state: progressState, bar: progressBar, percent: progressPercent }, { maxRps: tProvMaxRps });
                     srt = trResult.text;
                     if (trResult.failedChunks > 0) {
                         translateWarningMsg = `تکمیل شد، اما ⚠️ ${trResult.failedChunks} خط/بخش (از مجموع ${trResult.totalChunks} دسته) ترجمه نشدند (متن اصلی جایگزین شد).`;
@@ -334,8 +417,27 @@ export function processAudioFile(file, ctx) {
         }
     };
 
+    xhr.onload = async function () {
+        if (xhr.status < 200 || xhr.status >= 300) {
+            fail('خطای سرور پروایدر: ' + xhr.responseText);
+            return;
+        }
+        try { await handleData(JSON.parse(xhr.responseText)); }
+        catch (err) { fail('خطا: ' + err.message); }
+    };
     xhr.onerror = () => fail('خطای شبکه رخ داد.');
     xhr.ontimeout = () => fail('زمان درخواست به پایان رسید. لطفاً دوباره تلاش کنید.');
+
+    if (isCloudflareWhisper) {
+        loader.style.display = 'block';
+        transcribeWithCloudflare(file, cfSettings, (pct, msg) => {
+            progressBar.style.width = pct + '%';
+            progressPercent.innerText = pct + '%';
+            progressState.innerText = msg;
+        }).then((segments) => handleData({ segments }))
+          .catch((err) => fail('خطا: ' + err.message));
+        return;
+    }
 
     xhr.send(formData);
 }

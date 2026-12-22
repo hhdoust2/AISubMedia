@@ -30,6 +30,31 @@ export function getConfig() {
     return configData;
 }
 
+
+// ---------- Cloudflare Workers AI (گزینه داخلی) ----------
+export const CLOUDFLARE_PROVIDER_KEY = '__cloudflare__';
+const CF_STORAGE_KEY = 'cloudflare_settings';
+export const CF_DEFAULT_WHISPER_MODEL = '@cf/openai/whisper-large-v3-turbo';
+export const CF_DEFAULT_TRANSLATE_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
+export function getCloudflareSettings() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(CF_STORAGE_KEY) || '{}');
+        return {
+            accountId: String(raw.accountId || '').trim(),
+            apiToken: String(raw.apiToken || '').trim(),
+            whisperModel: String(raw.whisperModel || CF_DEFAULT_WHISPER_MODEL).trim(),
+            translateModel: String(raw.translateModel || CF_DEFAULT_TRANSLATE_MODEL).trim(),
+        };
+    } catch { return { accountId: '', apiToken: '', whisperModel: CF_DEFAULT_WHISPER_MODEL, translateModel: CF_DEFAULT_TRANSLATE_MODEL }; }
+}
+export function setCloudflareSettings(s) {
+    localStorage.setItem(CF_STORAGE_KEY, JSON.stringify(s));
+}
+export function cloudflareTranslateUrl(accountId) {
+    return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1`;
+}
+
 export function getBackendApiKey() {
     return configData.backend_api_key || '';
 }

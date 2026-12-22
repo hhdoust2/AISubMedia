@@ -1,8 +1,21 @@
 {
   "rewrites": [
-    { "source": "/translate-google", "destination": "/api/index" },
-    { "source": "/translate-ai", "destination": "/api/index" },
-    { "source": "/fetch-link", "destination": "/api/index" }
+    {
+      "source": "/translate-google",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/translate-ai",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/fetch-link",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/transcribe-cloudflare",
+      "destination": "/api/index"
+    }
   ],
   "functions": {
     "api/index.py": {

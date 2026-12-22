@@ -577,6 +577,71 @@ def _build_ai_endpoint_source(provider_url: str) -> str:
 FETCH_LINK_MAX_BYTES = 25 * 1024 * 1024
 
 
+
+@app.route("/transcribe-cloudflare", methods=["POST"])
+def transcribe_cloudflare():
+    """تبدیل صدا با Cloudflare Workers AI (Whisper).
+
+    کلادفلر مسیر سازگار با OpenAI برای صدا ندارد؛ فایل از مرورگر می‌آید و
+    اینجا به‌صورت base64 به اندپوینت اصلی Workers AI فرستاده می‌شود.
+    Account ID و توکن مال خود کاربر است و فقط در همین درخواست استفاده می‌شود.
+    """
+    auth_error = _require_backend_auth()
+    if auth_error is not None:
+        return auth_error
+    account_id = (request.form.get("account_id") or "").strip()
+    api_token = (request.form.get("api_token") or "").strip()
+    model = (request.form.get("model") or "@cf/openai/whisper-large-v3-turbo").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{16,64}", account_id):
+        return jsonify({"error": "Account ID کلادفلر معتبر نیست."}), 400
+    if not api_token:
+        return jsonify({"error": "API Token کلادفلر ارسال نشده است."}), 400
+    if not re.fullmatch(r"@cf/[A-Za-z0-9._/-]{1,120}", model):
+        return jsonify({"error": "نام مدل کلادفلر معتبر نیست."}), 400
+    audio_file = request.files.get("file")
+    if audio_file is None:
+        return jsonify({"error": "فایل صوتی ارسال نشده است."}), 400
+    audio_bytes = audio_file.read()
+    if not audio_bytes:
+        return jsonify({"error": "فایل صوتی خالی است."}), 400
+    if len(audio_bytes) > 4 * 1024 * 1024:
+        return jsonify({"error": "حجم هر تکه صدا بیش از حد مجاز است."}), 413
+    import base64 as _b64
+    endpoint = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    try:
+        resp = requests.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"},
+            json={"audio": _b64.b64encode(audio_bytes).decode("ascii"),
+                  "task": "transcribe", "vad_filter": True},
+            timeout=55,
+        )
+    except requests.exceptions.RequestException as e:
+        return jsonify({"error": f"خطای شبکه هنگام تماس با کلادفلر: {e}"}), 502
+    try:
+        payload = resp.json()
+    except ValueError:
+        return jsonify({"error": "پاسخ کلادفلر قابل خواندن نیست."}), 502
+    if resp.status_code >= 400 or not payload.get("success", True):
+        errors = payload.get("errors") or []
+        msg = "; ".join(str(e.get("message", e)) for e in errors) or f"HTTP {resp.status_code}"
+        return jsonify({"error": f"خطای کلادفلر: {msg}"}), 502
+    result = payload.get("result") or {}
+    segments = []
+    for seg in result.get("segments") or []:
+        try:
+            segments.append({
+                "start": float(seg.get("start", 0)),
+                "end": float(seg.get("end", 0)),
+                "text": str(seg.get("text", "")).strip(),
+            })
+        except (TypeError, ValueError):
+            continue
+    if not segments and result.get("text"):
+        segments = [{"start": 0.0, "end": 0.0, "text": str(result["text"]).strip()}]
+    return jsonify({"segments": segments, "text": result.get("text", "")})
+
+
 @app.route("/fetch-link", methods=["GET"])
 def fetch_link():
     auth_error = _require_backend_auth()

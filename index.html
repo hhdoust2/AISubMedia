@@ -226,6 +226,24 @@
                     </div>
                 </div>
 
+
+                <div class="section-box">
+                    <span class="section-title">☁️ Cloudflare Workers AI</span>
+                    <p class="hint-text">
+                        با پر کردن این بخش، گزینه «Cloudflare» به لیست پروایدرهای تبدیل صوت و ترجمه اضافه می‌شود و نیازی به انتخاب کلید جدا نیست. سهمیه رایگان: روزی ۱۰٬۰۰۰ Neurons (تقریباً ۲۱۴ دقیقه صدا). Account ID و API Token را از داشبورد کلادفلر بگیرید؛ فقط در همین مرورگر ذخیره می‌شوند.
+                    </p>
+                    <div class="stack">
+                        <input type="text" id="cfAccountId" placeholder="Cloudflare Account ID">
+                        <input type="password" id="cfApiToken" placeholder="Cloudflare API Token (Workers AI)">
+                        <select id="cfWhisperModel">
+                            <option value="@cf/openai/whisper-large-v3-turbo">مدل صدا: whisper-large-v3-turbo (پیشنهادی)</option>
+                            <option value="@cf/openai/whisper">مدل صدا: whisper</option>
+                        </select>
+                        <input type="text" id="cfTranslateModel" placeholder="مدل ترجمه (مثلا: @cf/meta/llama-3.3-70b-instruct-fp8-fast)">
+                        <button type="button" class="btn-primary" id="cfSaveBtn">ثبت تنظیمات کلادفلر ☁️</button>
+                    </div>
+                </div>
+
                 <div class="section-box section-box--wide">
                     <span class="section-title">✏️ ویرایش / حذف پروایدر و مدل</span>
                     <div class="field field--last">
