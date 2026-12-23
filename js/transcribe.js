@@ -42,13 +42,10 @@ async function cfTranscribeChunk(blob, filename, cf) {
     return data.segments || [];
 }
 
-async function transcribeWithCloudflare(file, cf, onProgress) {
-    if (file.size <= CF_MAX_DIRECT_BYTES) {
-        onProgress(30, 'در حال تبدیل صدا با Cloudflare Whisper...');
-        return await cfTranscribeChunk(file, file.name || 'audio', cf);
-    }
-    // فایل بزرگ: رمزگشایی در مرورگر و برش به تکه‌های ۲ دقیقه‌ای WAV تک‌کاناله 16kHz
-    onProgress(5, 'در حال آماده‌سازی تکه‌های صدا برای کلادفلر...');
+// رمزگشایی فایل در مرورگر و آماده‌سازی برش‌های WAV تک‌کانالهٔ 16kHz.
+// encodeChunk(i) تکهٔ i را همان لحظه می‌سازد تا همهٔ تکه‌ها هم‌زمان در
+// حافظه نمانند؛ offsetOf(i) شروع تکه به ثانیه است.
+async function decodeToChunks(file, chunkSeconds) {
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     let decoded;
     try { decoded = await audioCtx.decodeAudioData(await file.arrayBuffer()); }
@@ -57,7 +54,7 @@ async function transcribeWithCloudflare(file, cf, onProgress) {
     const total = decoded.length;
     const channels = [];
     for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c));
-    const chunkSamples = Math.floor(CF_CHUNK_SECONDS * srcRate);
+    const chunkSamples = Math.floor(chunkSeconds * srcRate);
     const chunks = Math.ceil(total / chunkSamples);
     const ratio = srcRate / 16000;
     const encodeChunk = (i) => {
@@ -73,6 +70,18 @@ async function transcribeWithCloudflare(file, cf, onProgress) {
         }
         return encodeWav16kMono(mono, 16000);
     };
+    const offsetOf = (i) => (i * chunkSamples) / srcRate;
+    return { chunks, encodeChunk, offsetOf };
+}
+
+async function transcribeWithCloudflare(file, cf, onProgress) {
+    if (file.size <= CF_MAX_DIRECT_BYTES) {
+        onProgress(30, 'در حال تبدیل صدا با Cloudflare Whisper...');
+        return await cfTranscribeChunk(file, file.name || 'audio', cf);
+    }
+    // فایل بزرگ: رمزگشایی در مرورگر و برش به تکه‌های ۲ دقیقه‌ای WAV تک‌کاناله 16kHz
+    onProgress(5, 'در حال آماده‌سازی تکه‌های صدا برای کلادفلر...');
+    const { chunks, encodeChunk, offsetOf } = await decodeToChunks(file, CF_CHUNK_SECONDS);
     // موازی‌سازی: حداکثر CF_PARALLEL_CHUNKS تکه هم‌زمان؛ نتیجه هر تکه در
     // جای خودش می‌نشیند تا ترتیب و آفست زمانی زیرنویس‌ها عوض نشود.
     // خطای هر تکه کل کار را با پیام روشن متوقف می‌کند (خروجی ناقص ساخته نمی‌شود).
@@ -86,7 +95,7 @@ async function transcribeWithCloudflare(file, cf, onProgress) {
             const i = next++;
             try {
                 const segs = await cfTranscribeChunk(encodeChunk(i), `chunk-${i}.wav`, cf);
-                const offset = (i * chunkSamples) / srcRate;
+                const offset = offsetOf(i);
                 results[i] = segs.map((s) => ({ ...s, start: s.start + offset, end: s.end + offset }));
             } catch (e) {
                 failure = new Error(`تکه ${i + 1} از ${chunks} ناموفق بود: ${e.message || e}`);
@@ -99,6 +108,105 @@ async function transcribeWithCloudflare(file, cf, onProgress) {
     await Promise.all(Array.from({ length: Math.min(CF_PARALLEL_CHUNKS, chunks) }, worker));
     if (failure) throw failure;
     return results.flat();
+}
+
+// ---------- مسیر مستقیم (Groq/OpenAI و سازگارها): فایل بزرگ تکه‌تکه ----------
+// سقف آپلود بیشتر پروایدرها حدود ۲۵ مگ است و تایم‌اوت ثابت برای فایل بزرگ
+// کافی نیست؛ فایل بالای ۱۸ مگ در مرورگر به تکه‌های ۲ دقیقه‌ای WAV بریده و
+// هر تکه جدا فرستاده می‌شود. همزمانی و فاصلهٔ شروع از rps مدل ویسپر می‌آید
+// (بدون rps: ۳ هم‌زمان، فاصلهٔ ۵۰۰ms)، هر تکه تا ۲ بار retry دارد و
+// تایم‌اوت هر تکه متناسب با حجمش است.
+const DIRECT_CHUNK_THRESHOLD_BYTES = 18 * 1024 * 1024;
+
+export function transcribeConcurrencyForRps(rps) {
+    const r = Number(rps);
+    if (!r || !isFinite(r) || r <= 0) return 3;
+    return Math.min(6, Math.max(1, Math.ceil(r * 4)));
+}
+
+async function directTranscribeChunk(blob, filename, endpoint, apiKey, model, timeoutMs) {
+    const fd = new FormData();
+    fd.append('file', blob, filename);
+    fd.append('model', model);
+    fd.append('temperature', '0.0');
+    fd.append('response_format', 'verbose_json');
+    fd.append('timestamp_granularities[]', 'segment');
+    fd.append('timestamp_granularities[]', 'word');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiKey}` },
+            body: fd,
+            signal: ctrl.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error?.message || data.error || ('خطای سرور پروایدر: ' + res.status));
+        return data;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function transcribeDirectChunked(file, endpoint, apiKey, model, maxRps, onProgress) {
+    onProgress(5, 'فایل بزرگ است؛ در حال آماده‌سازی تکه‌های صدا...');
+    const { chunks, encodeChunk, offsetOf } = await decodeToChunks(file, CF_CHUNK_SECONDS);
+    const concurrency = Math.min(transcribeConcurrencyForRps(maxRps), chunks);
+    const rps = Number(maxRps);
+    const startGapMs = rps > 0 && isFinite(rps) ? Math.ceil(1000 / rps) : 500;
+    const results = new Array(chunks);
+    let next = 0;
+    let done = 0;
+    let failure = null;
+    let nextSlot = 0;
+    let slotChain = Promise.resolve();
+    const reserveSlot = () => {
+        const scheduled = slotChain.then(async () => {
+            const wait = Math.max(0, nextSlot - Date.now());
+            if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+            nextSlot = Math.max(Date.now(), nextSlot) + startGapMs;
+        });
+        slotChain = scheduled;
+        return scheduled;
+    };
+    onProgress(10, `تبدیل ${chunks} تکه (${concurrency} هم‌زمان)...`);
+    const worker = async () => {
+        while (next < chunks && !failure) {
+            const i = next++;
+            const blob = encodeChunk(i);
+            const timeoutMs = Math.max(120000, Math.round(blob.size / (1024 * 1024)) * 30000);
+            let lastErr = null;
+            for (let attempt = 0; attempt < 3 && !failure; attempt++) {
+                try {
+                    await reserveSlot();
+                    const data = await directTranscribeChunk(blob, `chunk-${i}.wav`, endpoint, apiKey, model, timeoutMs);
+                    const offset = offsetOf(i);
+                    results[i] = {
+                        segments: (data.segments || []).map((s) => ({ ...s, start: s.start + offset, end: s.end + offset })),
+                        words: (data.words || []).map((w) => ({ ...w, start: w.start + offset, end: w.end + offset })),
+                    };
+                    lastErr = null;
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                    if (attempt < 2) await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+                }
+            }
+            if (lastErr) {
+                failure = new Error(`تکه ${i + 1} از ${chunks} بعد از ۳ تلاش ناموفق بود: ${lastErr.message || lastErr}`);
+                return;
+            }
+            done++;
+            onProgress(10 + Math.round((done / chunks) * 70), `تبدیل تکه‌ها: ${done} از ${chunks} تمام شد...`);
+        }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    if (failure) throw failure;
+    return {
+        segments: results.flatMap((r) => r.segments),
+        words: results.flatMap((r) => r.words),
+    };
 }
 
 // اگر Whisper تایم‌استمپ کلمه‌به‌کلمه برگردانده باشد (data.words)، شروع هر
@@ -161,6 +269,45 @@ function normalizeHallucinationText(text) {
         .replace(/[.!.؟…,:;،]+$/, '')
         .replace(/\s+/g, ' ')
         .trim();
+}
+
+// حلقهٔ تکرار داخل یک سگمنت: Whisper روی موسیقی/صدای غیرگفتاری گاهی یک
+// کلمه یا عبارت را ده‌ها بار پشت‌سرهم تکرار می‌کند (مثلاً «he does» ×۱۱۰
+// در ۰٫۸ ثانیه). تکرار پیاپی یک عبارت ۱ تا ۳ کلمه‌ای بیش از ۳ بار به یک
+// بار فروکاسته می‌شود؛ و اگر سرعت کلمه نسبت به مدت سگمنت ناممکن باشد
+// (بیش از ۸ کلمه در ثانیه) و بعد از فروکاستن هنوز ناممکن بماند، متن به
+// سقف ممکن بریده می‌شود تا خط خراب وارد زیرنویس نشود.
+export function cleanRepetitionLoops(segments) {
+    return (segments || []).map((seg) => {
+        const text = (seg.text || '').trim();
+        if (!text) return seg;
+        let words = text.split(/\s+/).filter(Boolean);
+        for (let n = 3; n >= 1; n--) {
+            const out = [];
+            let i = 0;
+            while (i < words.length) {
+                const phrase = words.slice(i, i + n).join(' ').toLowerCase();
+                let repeats = 1;
+                while (i + (repeats + 1) * n <= words.length
+                    && words.slice(i + repeats * n, i + (repeats + 1) * n).join(' ').toLowerCase() === phrase) {
+                    repeats++;
+                }
+                if (repeats > 3) {
+                    out.push(...words.slice(i, i + n));
+                    i += repeats * n;
+                } else {
+                    out.push(words[i]);
+                    i++;
+                }
+            }
+            words = out;
+        }
+        const duration = Math.max(0.1, (seg.end ?? 0) - (seg.start ?? 0));
+        const maxWords = Math.max(12, Math.floor(duration * 8));
+        if (words.length > maxWords) words = words.slice(0, maxWords);
+        const cleaned = words.join(' ');
+        return cleaned === text ? seg : { ...seg, text: cleaned };
+    });
 }
 
 export function filterHallucinatedSegments(segments) {
@@ -505,7 +652,9 @@ export function processAudioFile(file, ctx) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', audioEndpoint);
     xhr.setRequestHeader('Authorization', `Bearer ${wKey}`);
-    xhr.timeout = 120000;
+    // تایم‌اوت متناسب با حجم فایل: آپلود + پردازش فایل بزرگ از ۱۲۰ ثانیه
+    // ثابت رد می‌شد. حداقل ۱۲۰ ثانیه، به‌ازای هر مگ حدود ۱۵ ثانیه، سقف ۱۵ دقیقه.
+    xhr.timeout = Math.min(900000, Math.max(120000, Math.round(file.size / (1024 * 1024)) * 15000));
 
     xhr.upload.addEventListener('progress', (e) => {
         if (e.lengthComputable) {
@@ -530,7 +679,7 @@ export function processAudioFile(file, ctx) {
                 throw new Error('ساختار پاسخ زیرنویس معتبر نیست.');
             }
 
-            const filteredSegments = filterHallucinatedSegments(data.segments);
+            const filteredSegments = filterHallucinatedSegments(cleanRepetitionLoops(data.segments));
             if (filteredSegments.length === 0) {
                 throw new Error('هیچ مکالمه‌ای تشخیص داده نشد؛ فایل فقط موسیقی یا سکوت است؟');
             }
@@ -586,6 +735,17 @@ export function processAudioFile(file, ctx) {
             progressPercent.innerText = pct + '%';
             progressState.innerText = msg;
         }).then((segments) => handleData({ segments }))
+          .catch((err) => fail('خطا: ' + err.message));
+        return;
+    }
+
+    if (file.size > DIRECT_CHUNK_THRESHOLD_BYTES) {
+        loader.style.display = 'block';
+        transcribeDirectChunked(file, audioEndpoint, wKey, wModel, whisperMaxRps, (pct, msg) => {
+            progressBar.style.width = pct + '%';
+            progressPercent.innerText = pct + '%';
+            progressState.innerText = msg;
+        }).then((data) => handleData(data))
           .catch((err) => fail('خطا: ' + err.message));
         return;
     }

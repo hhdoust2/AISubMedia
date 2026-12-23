@@ -125,6 +125,20 @@ export async function translateSegmentsWithGoogle(segments, els) {
 }
 
 
+// همزمانی ترجمه از روی rps پروایدر: برای اینکه نرخ شروع درخواست واقعاً به
+// rps برسه، باید به‌اندازهٔ rps × زمان متوسط هر دسته درخواست هم‌زمان در
+// جریان باشه (دستهٔ ۲۵ خطی معمولاً حدود ۴ ثانیه طول می‌کشه). پس همزمانی
+// = ceil(rps × 4) با کف ۳ (کمتر از رفتار قبلی نشود) و سقف ۶ (هجوم
+// هم‌زمان بالا پروایدر را به 429 و retry می‌اندازد و کندتر می‌شود)؛
+// فاصلهٔ شروع درخواست‌ها همچنان جدا با minRequestIntervalMs کنترل می‌شه و
+// اگر پروایدر 429 بده، allowedConcurrency خودکار کم می‌شه. بدون rps
+// (مثل مسیر کلادفلر) همان ۳ قبلی می‌ماند.
+export function concurrencyForRps(rps) {
+    const r = Number(rps);
+    if (!r || !isFinite(r) || r <= 0) return 3;
+    return Math.min(6, Math.max(3, Math.ceil(r * 4)));
+}
+
 export async function translateSrtWithAI(srtText, provUrl, model, apiKey, els, options = {}) {
     // ترجمه هوشمند از طریق بک‌اند خودمان انجام می‌شود (نه مستقیم مرورگر به
     // پروایدر) تا مشکل CORS نداشته باشیم. فایل را یک‌جا به سرور نمی‌فرستیم؛
@@ -144,7 +158,7 @@ export async function translateSrtWithAI(srtText, provUrl, model, apiKey, els, o
         knownRps && knownRps < 0.5 ? 50 :
         25
     );
-    const concurrency = options.concurrency || 3;
+    const concurrency = options.concurrency || concurrencyForRps(knownRps);
 
     const blocks = parseSrtBlocks(srtText);
     if (blocks.length === 0) {
