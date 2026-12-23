@@ -140,9 +140,9 @@ export async function translateSrtWithAI(srtText, provUrl, model, apiKey, els, o
     // دسته‌های کوچک‌تر از قبل: دسته بزرگ‌تر یعنی احتمال بیشتر این‌که مدل
     // چند خط را با هم ادغام کند و همه ترجمه را زیر یک کلید بگذارد.
     const batchSize = options.batchSize || (
-        knownRps && knownRps < 0.2 ? 50 :
-        knownRps && knownRps < 0.5 ? 30 :
-        20
+        knownRps && knownRps < 0.2 ? 100 :
+        knownRps && knownRps < 0.5 ? 50 :
+        25
     );
     const concurrency = options.concurrency || 3;
 
